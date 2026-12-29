@@ -46,7 +46,6 @@ jobs:
             exit 1
           fi
 
-          # Copiar solo el código fuente de la app a una carpeta limpia
           APP_DIR="$RUNNER_TEMP/app_src"
           rm -rf "$APP_DIR"
           mkdir -p "$APP_DIR"
@@ -71,7 +70,7 @@ jobs:
           sudo apt-get install -y \
             git zip unzip curl wget python3-pip \
             build-essential patch ccache lld gettext pkg-config \
-            autoconf automake libtool libltdl-dev \
+            autoconf automake libtool libtool-bin libltdl-dev \
             cmake ninja-build zlib1g-dev libffi-dev libssl-dev \
             libbz2-dev libreadline-dev libsqlite3-dev liblzma-dev \
             libncurses5-dev libncursesw5-dev libtinfo5
@@ -84,7 +83,7 @@ jobs:
       - name: Instalar python-for-android y Cython
         run: |
           pip install --upgrade pip setuptools wheel
-          pip install "cython==3.0.11" meson ninja
+          pip install "cython==3.0.10" meson ninja
           pip install "git+https://github.com/kivy/python-for-android.git@master"
           p4a --version
 
@@ -112,7 +111,7 @@ jobs:
           sdkmanager, sdk_dir = sys.argv[1], sys.argv[2]
 
           rec_ndk = "28c"
-          rec_api = 35
+          rec_api = 33
           try:
               from pythonforandroid import recommendations as rec
               rec_ndk = getattr(rec, "RECOMMENDED_NDK_VERSION", rec_ndk)
@@ -127,7 +126,6 @@ jobs:
           )
           pkgs = re.findall(r"^\s*([A-Za-z0-9_;.\-]+)\s*\|", out, re.M)
 
-          # Solo build-tools estables (ignora versiones -rc / beta)
           bt = []
           for p in pkgs:
               m = re.fullmatch(r"build-tools;(\d+)\.(\d+)\.(\d+)", p)
@@ -138,7 +136,6 @@ jobs:
           bt_pkg = (same_bt[-1] if same_bt else bt[-1])[1]
           bt_ver = bt_pkg.split(";", 1)[1]
 
-          # NDK exacto recomendado por p4a (ej. 28c -> 28.2.x)
           m_ndk = re.match(r"(\d+)([a-z]?)", str(rec_ndk).lower())
           major = int(m_ndk.group(1))
           minor = (ord(m_ndk.group(2)) - ord("a")) if m_ndk.group(2) else 0
@@ -177,23 +174,35 @@ jobs:
           path: |
             ~/android-sdk
             ~/.p4a
-          key: p4a-v4-${{ runner.os }}-${{ steps.sdkinfo.outputs.android_api }}-${{ steps.sdkinfo.outputs.ndk_ver }}
+          key: p4a-v5-${{ runner.os }}-${{ steps.sdkinfo.outputs.android_api }}-${{ steps.sdkinfo.outputs.ndk_ver }}
           restore-keys: |
-            p4a-v4-${{ runner.os }}-
+            p4a-v5-${{ runner.os }}-
 
-      - name: Instalar Android SDK, Build-Tools y NDK
+      - name: Instalar Android SDK, cmdline-tools, Build-Tools y NDK
         run: |
           SDK_DIR="$HOME/android-sdk"
           SDKMANAGER="${{ steps.sdkinfo.outputs.sdkmanager }}"
           set +o pipefail
           (yes 2>/dev/null || true) | "$SDKMANAGER" --sdk_root="$SDK_DIR" \
+            "cmdline-tools;latest" \
             "platform-tools" \
             "${{ steps.sdkinfo.outputs.platform_pkg }}" \
             "${{ steps.sdkinfo.outputs.build_tools_pkg }}" \
             "${{ steps.sdkinfo.outputs.ndk_pkg }}"
-          (yes 2>/dev/null || true) | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null
 
-          echo "Verificando SDK/NDK/aidl:"
+          # Respaldo: asegurar cmdline-tools/latest/bin/sdkmanager dentro de $SDK_DIR
+          if [ ! -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "Copiando cmdline-tools dentro de $SDK_DIR..."
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            SRC_CT=$(dirname "$(dirname "$SDKMANAGER")")
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            cp -a "$SRC_CT" "$SDK_DIR/cmdline-tools/latest"
+          fi
+
+          (yes 2>/dev/null || true) | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses >/dev/null
+
+          echo "Verificando binarios dentro de $SDK_DIR:"
+          "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --version
           ls -la "$SDK_DIR/build-tools/${{ steps.sdkinfo.outputs.build_tools_ver }}/aidl"
           ls -la "$SDK_DIR/ndk/${{ steps.sdkinfo.outputs.ndk_ver }}"
 
@@ -210,7 +219,8 @@ jobs:
           export NDKAPI="24"
           export ANDROID_HOME="$SDK_DIR"
           export ANDROID_SDK_ROOT="$SDK_DIR"
-          export PATH="$SDK_DIR/platform-tools:$SDK_DIR/build-tools/$BT_VER:$PATH"
+          export ANDROID_NDK_HOME="$NDK_DIR"
+          export PATH="$SDK_DIR/cmdline-tools/latest/bin:$SDK_DIR/platform-tools:$SDK_DIR/build-tools/$BT_VER:$PATH"
 
           mkdir -p "$GITHUB_WORKSPACE/bin"
           cd "$GITHUB_WORKSPACE/bin"
@@ -223,12 +233,11 @@ jobs:
             --name "IG Comment Farmer" \
             --version 1.1.0 \
             --bootstrap sdl2 \
-            --requirements python3,kivy,openssl,requests,urllib3,charset-normalizer,idna,certifi \
+            --requirements python3,kivy,openssl,requests,urllib3,charset-normalizer==2.1.1,idna,certifi \
             --permission INTERNET \
             --permission ACCESS_NETWORK_STATE \
             --permission WAKE_LOCK \
             --arch arm64-v8a \
-            --arch armeabi-v7a \
             --android-api "$ANDROID_API" \
             --ndk-api 24 \
             --sdk-dir "$SDK_DIR" \
