@@ -18,7 +18,6 @@ jobs:
       - name: Localizar o descomprimir proyecto
         id: locate
         run: |
-          # Si el proyecto se subió como .zip sin descomprimir, lo extrae solo
           if [ -z "$(find . -maxdepth 4 -name 'buildozer.spec')" ]; then
             for z in $(find . -maxdepth 2 -name "*.zip"); do
               echo "Descomprimiendo $z..."
@@ -37,11 +36,13 @@ jobs:
           echo "Proyecto encontrado en: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Instalar dependencias del sistema
+      - name: Priorizar IPv4 e instalar dependencias del sistema
         run: |
+          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk python3-pip \
+            git zip unzip openjdk-17-jdk python3-pip ant \
+            build-essential patch ccache \
             autoconf libtool pkg-config zlib1g-dev \
             libncurses5-dev libncursesw5-dev libtinfo5 \
             cmake libffi-dev libssl-dev automake
@@ -66,10 +67,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-buildozer-
 
+      - name: Preinstalar Apache Ant local
+        run: |
+          mkdir -p ~/.buildozer/android/platform/apache-ant-1.9.4/bin
+          cp -a /usr/share/ant/* ~/.buildozer/android/platform/apache-ant-1.9.4/
+          ln -sf /usr/bin/ant ~/.buildozer/android/platform/apache-ant-1.9.4/bin/ant
+
       - name: Compilar APK Debug
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          # Asegura soporte SSL para conexiones HTTPS en Android
           if ! grep -q "openssl" buildozer.spec; then
             sed -i 's/^requirements = /requirements = openssl,/' buildozer.spec
           fi
