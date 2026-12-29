@@ -1,50 +1,150 @@
-name: Compilar APK Nativo (Android Java + Gradle)
+name: Compilar APK Nativo (Auto-versión más nueva)
 
 on:
   push:
-    branches:
-      - main
-      - master
   workflow_dispatch:
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-android:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Descargar código del repositorio
+      - name: Descargar código del repositorio (con historial para detectar la versión más nueva)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Localizar o descomprimir proyecto Android
+      - name: Detectar y preparar automáticamente la versión más nueva
         id: locate
         run: |
-          PROJECT_DIR=""
-          if [ -f "settings.gradle" ] && [ -f "app/build.gradle" ]; then
-            PROJECT_DIR="."
-          else
-            # Busca el ZIP que contenga el proyecto Android (ignora zips viejos de Python)
-            for z in $(find . -maxdepth 2 -name "*.zip" | sort -Vr); do
-              if unzip -l "$z" | grep -q "settings.gradle"; then
-                echo "Descomprimiendo proyecto Android desde $z..."
-                rm -rf android_project
-                unzip -qo "$z" -d android_project
-                break
-              fi
-            done
-            FOUND=$(find . -maxdepth 4 -name "settings.gradle" | head -n 1 || true)
-            if [ -n "$FOUND" ]; then
-              PROJECT_DIR=$(dirname "$FOUND")
-            fi
-          fi
+          python3 - << 'PYEOF'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import zipfile
 
-          if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "::error::No se encontró el proyecto Android (settings.gradle + app/build.gradle). Sube ig_comment_farmer_android.zip a la pestaña Code."
-            ls -la
-            exit 1
-          fi
+          def natural_key(s):
+              return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", s)]
 
-          echo "Proyecto Android listo en: $PROJECT_DIR"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          def git_timestamp(path):
+              try:
+                  out = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", path],
+                      text=True,
+                      stderr=subprocess.DEVNULL,
+                  ).strip()
+                  return int(out) if out.isdigit() else 0
+              except Exception:
+                  return 0
+
+          def parse_version_info(gradle_text):
+              vc_m = re.search(r"\bversionCode\s+(\d+)", gradle_text)
+              vn_m = re.search(r'\bversionName\s+["\']([^"\']+)["\']', gradle_text)
+              vc = int(vc_m.group(1)) if vc_m else 0
+              vn = vn_m.group(1) if vn_m else "0.0.0"
+              return vc, vn
+
+          def version_tuple(vn):
+              nums = [int(x) for x in re.findall(r"\d+", vn)]
+              return tuple(nums) if nums else (0,)
+
+          candidates = []
+          skip_dirs = {".git", ".github", "android_project", "proyecto_unzipped"}
+
+          # 1. Buscar proyectos Android descomprimidos
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              if root.count(os.sep) > 3:
+                  continue
+              if "settings.gradle" in files and os.path.isfile(os.path.join(root, "app", "build.gradle")):
+                  app_gradle = os.path.join(root, "app", "build.gradle")
+                  with open(app_gradle, "r", encoding="utf-8", errors="ignore") as fh:
+                      vc, vn = parse_version_info(fh.read())
+                  ts = max(git_timestamp(root), git_timestamp(app_gradle))
+                  candidates.append({
+                      "kind": "dir",
+                      "path": root,
+                      "ts": ts,
+                      "vc": vc,
+                      "vn": vn,
+                      "label": f"carpeta '{root}'",
+                  })
+
+          # 2. Buscar todos los archivos .zip de Android (ignora .zip viejos de Python y soporta espacios)
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              if root.count(os.sep) > 2:
+                  continue
+              for fname in files:
+                  if not fname.lower().endswith(".zip"):
+                      continue
+                  zpath = os.path.join(root, fname)
+                  try:
+                      with zipfile.ZipFile(zpath, "r") as zf:
+                          names = zf.namelist()
+                          has_settings = any(n.endswith("settings.gradle") for n in names)
+                          gradle_entries = [n for n in names if n.endswith("app/build.gradle")]
+                          if not (has_settings and gradle_entries):
+                              continue
+                          gradle_text = zf.read(gradle_entries[0]).decode("utf-8", errors="ignore")
+                          vc, vn = parse_version_info(gradle_text)
+                          ts = git_timestamp(zpath)
+                          candidates.append({
+                              "kind": "zip",
+                              "path": zpath,
+                              "ts": ts,
+                              "vc": vc,
+                              "vn": vn,
+                              "label": f"zip '{zpath}'",
+                          })
+                  except Exception as exc:
+                      print(f"Aviso leyendo {zpath}: {exc}")
+
+          if not candidates:
+              print("::error::No se encontró ningún proyecto Android válido (ni descomprimido ni en .zip).")
+              sys.exit(1)
+
+          # Prioridad: 1) Commit más reciente, 2) versionCode más alto, 3) versionName más alto, 4) nombre
+          candidates.sort(
+              key=lambda c: (c["ts"], c["vc"], version_tuple(c["vn"]), natural_key(c["path"])),
+              reverse=True,
+          )
+
+          print("Versiones Android encontradas (de más nueva a más vieja):")
+          for idx, c in enumerate(candidates, 1):
+              print(f"  {idx}. {c['label']} -> v{c['vn']} (versionCode={c['vc']}, commit_ts={c['ts']})")
+
+          winner = candidates[0]
+          print(f"\n==> Compilando automáticamente la más nueva: {winner['label']} (v{winner['vn']}, code {winner['vc']})")
+
+          if winner["kind"] == "zip":
+              out_dir = "android_project"
+              if os.path.exists(out_dir):
+                  shutil.rmtree(out_dir)
+              os.makedirs(out_dir, exist_ok=True)
+              with zipfile.ZipFile(winner["path"], "r") as zf:
+                  zf.extractall(out_dir)
+              project_dir = None
+              for root, _dirs, files in os.walk(out_dir):
+                  if "settings.gradle" in files and os.path.isfile(os.path.join(root, "app", "build.gradle")):
+                      project_dir = root
+                      break
+              if not project_dir:
+                  print("::error::El ZIP seleccionado no contiene settings.gradle y app/build.gradle.")
+                  sys.exit(1)
+          else:
+              project_dir = winner["path"]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"project_dir={project_dir}\n")
+              gh_out.write(f"app_version={winner['vn']}\n")
+          PYEOF
 
       - name: Configurar Java 17
         uses: actions/setup-java@v4
@@ -72,7 +172,7 @@ jobs:
           fi
           echo "sdk.dir=$SDK_DIR" > "${{ steps.locate.outputs.project_dir }}/local.properties"
 
-      - name: Compilar APK Debug
+      - name: Compilar APK Debug (v${{ steps.locate.outputs.app_version }})
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
           gradle assembleDebug --no-daemon --stacktrace
@@ -81,6 +181,6 @@ jobs:
       - name: Subir APK generado como artefacto
         uses: actions/upload-artifact@v4
         with:
-          name: ig-comment-farmer-apk
-          path: "**/app/build/outputs/apk/debug/*.apk"
+          name: ig-comment-farmer-v${{ steps.locate.outputs.app_version }}-apk
+          path: "${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk"
           retention-days: 14
