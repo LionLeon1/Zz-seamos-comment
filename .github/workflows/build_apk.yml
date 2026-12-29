@@ -27,7 +27,7 @@ jobs:
 
           SPEC_PATH=$(find . -maxdepth 4 -name "buildozer.spec" | head -n 1)
           if [ -z "$SPEC_PATH" ]; then
-            echo "::error::Faltan los archivos del proyecto. Sube main.py y buildozer.spec (o el .zip) en la pestaña Code."
+            echo "::error::Faltan main.py, ig_client.py y buildozer.spec en el repositorio."
             ls -la
             exit 1
           fi
@@ -36,36 +36,73 @@ jobs:
           echo "Proyecto encontrado en: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
       - name: Priorizar IPv4 e instalar dependencias del sistema
         run: |
           echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk python3-pip ant \
-            build-essential patch ccache \
-            autoconf libtool pkg-config zlib1g-dev \
+            git zip unzip python3-pip ant \
+            build-essential patch ccache lld gettext \
+            autoconf libtool libltdl-dev pkg-config zlib1g-dev \
             libncurses5-dev libncursesw5-dev libtinfo5 \
             cmake libffi-dev libssl-dev automake
 
-      - name: Configurar Python
+      - name: Configurar Python 3.10
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
       - name: Instalar Buildozer y Cython
         run: |
-          pip install --upgrade pip setuptools wheel
-          pip install buildozer cython==0.29.36
+          pip install --upgrade pip
+          pip install "setuptools<70" wheel "cython==0.29.36" "buildozer==1.5.0"
 
-      - name: Cachear directorio de Buildozer
+      - name: Cachear SDK, NDK y Buildozer
         uses: actions/cache@v4
         with:
           path: |
             ${{ steps.locate.outputs.project_dir }}/.buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-${{ hashFiles('**/buildozer.spec') }}
+            ~/android-sdk
+          key: v3-${{ runner.os }}-buildozer-${{ hashFiles('**/buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-
+            v3-${{ runner.os }}-buildozer-
+
+      - name: Preparar Android SDK, Build-Tools estables y NDK 25b
+        run: |
+          SDK_DIR="$HOME/android-sdk"
+          mkdir -p "$SDK_DIR"
+
+          SDKMANAGER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -maxdepth 4 -name "sdkmanager" 2>/dev/null | head -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Descargando Android Command Line Tools..."
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
+            unzip -qo /tmp/cmdline-tools.zip -d /tmp/cmdline-tmp
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv /tmp/cmdline-tmp/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          echo "Usando sdkmanager: $SDKMANAGER"
+          set +o pipefail
+          (yes 2>/dev/null || true) | "$SDKMANAGER" --sdk_root="$SDK_DIR" \
+            "platform-tools" \
+            "platforms;android-33" \
+            "build-tools;33.0.2" \
+            "build-tools;34.0.0" \
+            "ndk;25.1.8937393"
+          (yes 2>/dev/null || true) | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null
+
+          echo "Verificando aidl y NDK..."
+          ls -la "$SDK_DIR/build-tools/34.0.0/aidl"
+          ls -la "$SDK_DIR/ndk/25.1.8937393"
 
       - name: Preinstalar Apache Ant local
         run: |
@@ -76,9 +113,15 @@ jobs:
       - name: Compilar APK Debug
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          if ! grep -q "openssl" buildozer.spec; then
-            sed -i 's/^requirements = /requirements = openssl,/' buildozer.spec
-          fi
+          SDK_DIR="$HOME/android-sdk"
+          NDK_DIR="$HOME/android-sdk/ndk/25.1.8937393"
+          export ANDROID_HOME="$SDK_DIR"
+          export ANDROID_SDK_ROOT="$SDK_DIR"
+
+          # Evita que Buildozer intente instalar build-tools beta/rotos (ej. 38.0.0rc2)
+          sed -i '/^android\.sdk_path/d; /^android\.ndk_path/d; /^android\.skip_update/d' buildozer.spec
+          sed -i "/^\[app\]/a android.sdk_path = $SDK_DIR\nandroid.ndk_path = $NDK_DIR\nandroid.skip_update = True" buildozer.spec
+
           set +o pipefail
           (yes 2>/dev/null || true) | buildozer -v android debug
 
