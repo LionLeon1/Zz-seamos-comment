@@ -15,6 +15,28 @@ jobs:
       - name: Descargar código del repositorio
         uses: actions/checkout@v4
 
+      - name: Localizar o descomprimir proyecto
+        id: locate
+        run: |
+          # Si el proyecto se subió como .zip sin descomprimir, lo extrae solo
+          if [ -z "$(find . -maxdepth 4 -name 'buildozer.spec')" ]; then
+            for z in $(find . -maxdepth 2 -name "*.zip"); do
+              echo "Descomprimiendo $z..."
+              unzip -o "$z" -d proyecto_unzipped
+            done
+          fi
+
+          SPEC_PATH=$(find . -maxdepth 4 -name "buildozer.spec" | head -n 1)
+          if [ -z "$SPEC_PATH" ]; then
+            echo "::error::Faltan los archivos del proyecto. Sube main.py y buildozer.spec (o el .zip) en la pestaña Code."
+            ls -la
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SPEC_PATH")
+          echo "Proyecto encontrado en: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
       - name: Instalar dependencias del sistema
         run: |
           sudo apt-get update
@@ -38,19 +60,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            .buildozer
+            ${{ steps.locate.outputs.project_dir }}/.buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-${{ hashFiles('**/buildozer.spec') }}
           restore-keys: |
             ${{ runner.os }}-buildozer-
 
       - name: Compilar APK Debug
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          yes | buildozer -v android debug
+          # Asegura soporte SSL para conexiones HTTPS en Android
+          if ! grep -q "openssl" buildozer.spec; then
+            sed -i 's/^requirements = /requirements = openssl,/' buildozer.spec
+          fi
+          set +o pipefail
+          (yes 2>/dev/null || true) | buildozer -v android debug
 
       - name: Subir APK generado como artefacto
         uses: actions/upload-artifact@v4
         with:
           name: ig-comment-farmer-apk
-          path: bin/*.apk
+          path: "**/bin/*.apk"
           retention-days: 14
